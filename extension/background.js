@@ -55,6 +55,35 @@ async function naraRequest(path, body) {
   }
 }
 
+// 첨부파일 하나를 사이트에서 받아 나라 앱으로 보낸다. 내용이 커서 페이지를 거치지 않고 여기서 바로 옮긴다.
+const FILE_PATH = '/C0/C0_02/C0_02_01_050_cstpop_FILEDOWN.do';
+async function naraFile(key, f, origin) {
+  const s = { ...(await chrome.storage.sync.get({ naraUrl: '' })), ...(await chrome.storage.local.get({ naraToken: '' })) };
+  if (!s.naraUrl) return { ok: false, error: '나라 앱 주소가 설정되지 않았습니다' };
+  try {
+    const res = await fetch(origin + FILE_PATH, {
+      method: 'POST',
+      credentials: 'include',
+      body: new URLSearchParams({ P_INST_PLN_NO: f.pln, P_ATCH_TYPE: '430', P_ATCH_NO: f.no, P_ATCH_PAGE: f.page }),
+    });
+    if (!res.ok) return { ok: false, error: `내려받기 HTTP ${res.status}` };
+    const blob = await res.blob();
+    const head = await blob.slice(0, 200).text();
+    // 로그인이 풀렸거나 파일이 없으면 파일 대신 안내 화면이 온다
+    if (!blob.size || /^\s*(<!doctype|<html|<script)/i.test(head)) return { ok: false, error: '파일 대신 안내 화면이 왔습니다' };
+    const q = new URLSearchParams({ key, kind: f.kind, name: f.name });
+    const up = await fetch(`${s.naraUrl.replace(/\/+$/, '')}/api/nr-plans/file?${q}`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${s.naraToken}`, 'Content-Type': 'application/octet-stream' },
+      body: blob,
+    });
+    const j = await up.json().catch(() => ({}));
+    return up.ok && j.ok ? { ok: true } : { ok: false, error: j.error || `나라 앱 HTTP ${up.status}` };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
 // 크롤링 중 새 팝업 창이 열렸는지 기록 (열리지 않았는지/열렸는데 못 읽었는지 구분용)
 chrome.tabs.onCreated.addListener((tab) => {
   if (tab.openerTabId == null) return;
@@ -75,6 +104,14 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'nara-send') {
     naraRequest('/api/nr-plans', { rows: msg.rows }).then(sendResponse);
+    return true;
+  }
+  if (msg.type === 'nara-known') {
+    naraRequest('/api/nr-plans/known', { keys: msg.keys }).then(sendResponse);
+    return true;
+  }
+  if (msg.type === 'nara-file') {
+    naraFile(msg.key, msg.file, sender.origin || new URL(sender.url).origin).then(sendResponse);
     return true;
   }
   if (msg.type === 'nara-ping') {

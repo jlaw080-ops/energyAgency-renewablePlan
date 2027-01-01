@@ -7,6 +7,8 @@
 //   '준공일 조건 없이 전체 받기'(crawlAll)를 켜면 준공 경과·일정 없음 건도 모두 받는다
 //              (나라 앱 주소가 설정돼 있으면 나라 앱에도 보냄)
 //   작업 기록(crawlLog)에 남긴 건은 다음 실행 때 건너뜀
+//   나라 앱에 있는 설치계획서는 '첨부서류'의 도면·장비일람표(지열이면 이용검토서·기타 서류까지)도 받아 나라 앱에 보낸다.
+//   이미 보낸 건도 첨부를 아직 안 받았거나 진행상태가 바뀌었으면 다시 열어 새 파일만 받는다
 //   한 페이지가 끝나면 다음 페이지 번호를 눌러 계속 진행
 //
 // 팝업이 자동으로 열리지 않는 환경(팝업 차단 등)에서는 "직접 클릭 모드"로 바뀐다:
@@ -17,7 +19,7 @@
   if (window.__nrCrawlLoaded) return;
   window.__nrCrawlLoaded = true;
 
-  const VERSION = '1.5.0';
+  const VERSION = '1.7.0';
   const isTop = window.top === window;
   const STATE = 'crawlState';     // { running, awaiting, assist, page, stats, startedAt, all }
   const ALL = 'crawlAll';         // (sync) 준공일 조건 없이 전체 받기 — 패널 체크박스
@@ -199,7 +201,18 @@
       start: getField('착공예정일'),
       end: getField('준공예정일'),
       energy: getEnergy(),
+      form: planForm(),
     };
+  }
+
+  // 첨부서류 목록을 물을 때 사이트 화면이 함께 보내는 값 (내부 계획번호 등)
+  function planForm() {
+    const out = {};
+    for (const n of ['hi_inst_pln_no', 'hi_app_sec_cd', 'hi_proc_stat_code', 'hi_action', 'hi_cal_old_yn']) {
+      const e = document.getElementById(n);
+      if (e) out[n] = e.value;
+    }
+    return out;
   }
 
   function popupDiag() {
@@ -298,8 +311,8 @@
         }
       }
       const I = colMap
-        ? { no: colMap['신청번호'], noHidden: colMap['신청번호#2'], name: colMap['건물명'], org: colMap['기관명'], kind: colMap['신청서구분'], first: colMap['최초신청일자'] }
-        : { no, name, org: tx.indexOf('기관명'), kind: tx.indexOf('신청서구분'), first: tx.indexOf('최초신청일자') };
+        ? { no: colMap['신청번호'], noHidden: colMap['신청번호#2'], name: colMap['건물명'], org: colMap['기관명'], kind: colMap['신청서구분'], first: colMap['최초신청일자'], stage: colMap['진행상태'] }
+        : { no, name, org: tx.indexOf('기관명'), kind: tx.indexOf('신청서구분'), first: tx.indexOf('최초신청일자'), stage: tx.indexOf('진행상태') };
       return { tr, table: tr.closest('table'), cols: vc.length, I, grid: !!colMap };
     }
     return null;
@@ -387,7 +400,7 @@
       const key = /^\d{6,}$/.test(no) ? no
         : /^\d{6,}$/.test(hidden) ? `ID${hidden}` // 작성중(신청번호 없음) 건은 그리드 내부 번호 사용
           : `${txt(I.org)}|${txt(I.name)}|${txt(I.kind)}|${txt(I.first)}`;
-      items.push({ key, no, org: txt(I.org), name: name.trim(), kind: txt(I.kind), link, row: r.tr || cell.closest('tr') });
+      items.push({ key, no, org: txt(I.org), name: name.trim(), kind: txt(I.kind), stage: txt(I.stage), link, row: r.tr || cell.closest('tr') });
     }
     return { header: h, tables: [h.table, ...body.tables].filter(Boolean), items };
   }
@@ -567,6 +580,67 @@
     return { data: box.data };
   }
 
+  // =====================================================================
+  // 첨부서류: 목록을 물어 필요한 파일만 나라 앱으로 보낸다
+  // =====================================================================
+  const ATTACH_URL = '/C0/C0_02/C0_02_01_050_cstpop_grid';
+  const SLOT_KIND = { 5: 'drawing', 7: 'equipment' }; // 첨부서류 화면의 칸: 5 설치도면·배치도, 7 장비일람표, 8 기타
+  const ETC_SLOT = 8;
+  const ALL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8];
+  const isReview = (name) => /지열.*검토|이용검토/.test(String(name).normalize('NFC').replace(/[\s_()\-.]/g, ''));
+
+  async function slotFiles(form, slot) {
+    const res = await fetch(`${ATTACH_URL}${slot === 1 ? '' : slot}.do`, {
+      method: 'POST',
+      headers: { 'X-Requested-With': 'XMLHttpRequest' },
+      body: new URLSearchParams(form),
+      signal: AbortSignal.timeout(20000),
+    });
+    if (!res.ok) throw new Error(`첨부 목록 HTTP ${res.status}`);
+    const list = (await res.json()).list;
+    if (!Array.isArray(list)) throw new Error('첨부 목록을 읽을 수 없습니다');
+    return list.filter((f) => f.ATCH_FILE_TERM && f.ATCH_NO != null && f.ATCH_PAGE != null);
+  }
+
+  // 받을 파일 목록. 지열이용검토서는 정해진 칸이 없어, 지열 사업이면 모든 칸에서 이름으로 찾고
+  // 이름이 다를 때를 대비해 기타 칸도 받는다
+  async function wantedFiles(d) {
+    const geo = (d.energy || []).some((e) => /지열/.test(e.source));
+    const out = [];
+    for (const slot of geo ? ALL_SLOTS : Object.keys(SLOT_KIND).map(Number)) {
+      for (const f of await slotFiles(d.form, slot)) {
+        const kind = geo && isReview(f.ATCH_FILE_TERM) ? 'geo_review' : SLOT_KIND[slot] || (slot === ETC_SLOT ? 'other' : null);
+        if (kind) out.push({ id: `${f.ATCH_NO}-${f.ATCH_PAGE}`, kind, name: f.ATCH_FILE_TERM, pln: f.INST_PLN_NO || d.form.hi_inst_pln_no, no: f.ATCH_NO, page: f.ATCH_PAGE });
+      }
+    }
+    return out;
+  }
+
+  // 첨부를 받아 기록(entry.files)을 채운다. 하나라도 실패하면 done을 남기지 않아 다음 실행 때 나머지를 다시 받는다
+  async function collectFiles(it, d, entry, stats) {
+    const files = { got: [...((entry.files && entry.files.got) || [])] };
+    entry.files = files;
+    try {
+      if (!d.form || !d.form.hi_inst_pln_no) throw new Error('설치계획서 내부 번호를 찾지 못했습니다');
+      let failed = 0;
+      for (const f of await wantedFiles(d)) {
+        if (files.got.includes(f.id)) continue;
+        if (!(await getState()).running) return;
+        ui(`첨부 받는 중: ${f.name}`);
+        const r = await send({ type: 'nara-file', key: it.key, file: f });
+        if (r && r.ok) { files.got.push(f.id); stats.files = (stats.files || 0) + 1; }
+        else { failed++; files.error = `${f.name}: ${(r && r.error) || '응답 없음'}`; }
+      }
+      stats.fileErrors = (stats.fileErrors || 0) + failed;
+      if (!failed) { files.done = true; files.stage = it.stage; }
+    } catch (e) {
+      files.error = String(e && e.message || e);
+      stats.fileErrors = (stats.fileErrors || 0) + 1;
+    }
+  }
+
+  const needsFiles = (entry, it) => !entry.files || !entry.files.done || entry.files.stage !== it.stage;
+
   let running = false;
   async function runCrawl() {
     if (running) return;
@@ -581,6 +655,11 @@
         ui(`${pg ? pg.cur : 1}페이지: 목록 ${list.items.length}건`);
         if (!list.items.length) await sleep(1000);
 
+        // 나라 앱에 있는 설치계획서만 첨부를 받는다. 묻지 못하면(옛 나라 앱 등) 첨부 없이 진행한다
+        const asked = settings.naraUrl ? await send({ type: 'nara-known', keys: list.items.map((x) => x.key) }) : null;
+        const known = new Set((asked && asked.ok && asked.keys) || []);
+        const takesFiles = !!(asked && asked.ok);
+
         for (const it of list.items) {
           let st = await getState();
           if (!st.running) { ui(); return; }
@@ -589,7 +668,8 @@
           // 이미 처리한 건은 건너뜀. 단, 일정이 비어 제외했던 건은 그 사이 입력됐을 수 있어 다시 확인.
           // 전체 받기면 준공 경과로 제외했던 건도 다시 열어 받는다
           const prev = log[it.key] && log[it.key].status;
-          if (prev && prev !== 'nodate' && !(all && prev === 'past')) continue;
+          const handled = prev && prev !== 'nodate' && !(all && prev === 'past');
+          if (handled && !(known.has(it.key) && needsFiles(log[it.key], it))) continue;
 
           const res = await openOne(it);
           st = await getState();
@@ -607,11 +687,21 @@
           }
           failStreak = 0;
           const d = res.data;
+          if (handled) {
+            // 이미 보낸 건: 첨부만 받는다
+            await collectFiles(it, d, log[it.key], stats);
+            await set({ [LOG]: log });
+            await patchState({ stats });
+            ui();
+            await sleep(Number(settings.crawlDelay) || 1000);
+            continue;
+          }
           const end = ymd(d.end);
           const noDate = !ymd(d.start) || !end;
           const past = !!end && end < todayStart();
           const entry = { org: d.org || it.org, name: d.name || it.name, end: fmtDate(d.end), at: new Date().toISOString() };
           // 전체 받기면 날짜 조건으로 빼지 않고 기록에 표시만 남긴다 (설정 페이지 작업 기록에 보임)
+          if (log[it.key] && log[it.key].files) entry.files = log[it.key].files; // 받아 둔 첨부 기록은 이어 간다
           if (all && noDate) entry.nodate = true;
           if (all && past) entry.past = true;
 
@@ -660,8 +750,10 @@
               }
               log[it.key].nara = r.match;
               stats.nara = (stats.nara || 0) + 1;
+              known.add(it.key);
             }
           }
+          if (takesFiles && known.has(it.key) && needsFiles(log[it.key], it)) await collectFiles(it, d, log[it.key], stats);
           await set({ [LOG]: log });
           await patchState({ stats });
           ui();
@@ -803,7 +895,8 @@
     panel.querySelector('#nrcrawl-all').disabled = !!st.running;
     const how = st.all ? '포함' : '제외';
     panel.querySelector('#nrcrawl-stats').innerHTML =
-      `<span>시트 작성 <b>${s.written || 0}</b></span><span>수집 <b>${s.collected || 0}</b></span><span>나라 앱 <b>${s.nara || 0}</b></span>` +
+      `<span>시트 작성 <b>${s.written || 0}</b></span><span>수집 <b>${s.collected || 0}</b></span><span>나라 앱 <b>${s.nara || 0}</b></span><span>첨부 <b>${s.files || 0}</b></span>` +
+      (s.fileErrors ? `<span>첨부 실패 <b>${s.fileErrors}</b></span>` : '') +
       `<span>준공 경과 ${how} <b>${s.past || 0}</b></span><span>시트에 이미 있음 <b>${s.exists || 0}</b></span><span>일정 없음 ${how} <b>${s.nodate || 0}</b></span><span>오류 <b>${s.error || 0}</b></span>` +
       (st.running && st.assist ? '<span class="assist">직접 클릭 모드</span>' : '');
     const m = panel.querySelector('#nrcrawl-msg');

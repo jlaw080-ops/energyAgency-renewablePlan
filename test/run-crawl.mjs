@@ -131,6 +131,7 @@ function popupHtml(id, sb) {
   const en = p.energy.map((e, i) => `<tr><td>${i + 1}</td><td><a href="#">${e[0]}</a></td><td>${e[1]}</td><td>${e[2]}</td><td>864</td><td>1.26</td><td>1</td><td><button>수정</button></td></tr>`).join('');
   // 실제 화면처럼 값은 페이지가 뜬 뒤 스크립트로 채운다
   return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>설치계획서</title></head><body>
+  <input type="hidden" id="hi_inst_pln_no" value="PLN-${id}"><input type="hidden" id="hi_proc_stat_code" value="A11040">
   <h3>기관개요</h3>
   <table border="1">
    <tr><th>신청번호</th><td>${p.no}</td><th>신청구분</th><td><select><option>설치계획</option></select></td><th><span>*</span>대표자명</th><td><input id="rep" value=""></td></tr>
@@ -173,15 +174,32 @@ const tokens = new Set();
 let popupsOpened = 0;
 // ---------- 가짜 나라 앱 (POST /api/nr-plans, GET /api/nr-plans/ping, Bearer 토큰) ----------
 const NARA_TOKEN = 'test-import-token';
-let naraRows = [];
+let naraRows = [], naraFiles = [], naraFailOnce = true, loginPage = false;
+const naraKnown = new Set();
+// 사이트 첨부서류: 칸 번호 → 파일. 지열 사업(2603040001)에만 여러 칸을 둔다
+const ATT = {
+  'PLN-2603040001': { 1: [['1', '1', '설치계획서.pdf']], 5: [['8', '30', '지열 배치도.pdf'], ['8', '31', 'BIPV 설치도.pdf']], 7: [['10', '29', '장비일람표.pdf']], 8: [['11', '5', '지열_이용 검토서(최종).pdf'], ['11', '6', '건축허가서.pdf']] },
+  'PLN-2608280007': { 5: [['8', '1', '배치도.pdf']], 8: [['11', '1', '인증서.pdf']] },
+};
 const server = http.createServer((req, res) => {
   const u = new URL(req.url, 'http://x');
   if (u.pathname.startsWith('/nara/api/nr-plans')) {
     res.setHeader('content-type', 'application/json');
     if (req.headers.authorization !== `Bearer ${NARA_TOKEN}`) { res.statusCode = 401; return res.end('{"ok":false}'); }
     if (u.pathname.endsWith('/ping')) return res.end('{"ok":true}');
+    if (u.pathname.endsWith('/file')) {
+      const parts = []; req.on('data', (c) => parts.push(c)); req.on('end', () => {
+        const q = u.searchParams;
+        if (naraFailOnce && q.get('name') === '장비일람표.pdf') { naraFailOnce = false; res.statusCode = 503; return res.end('{"ok":false,"error":"바쁨"}'); }
+        naraFiles.push({ key: q.get('key'), kind: q.get('kind'), name: q.get('name'), body: Buffer.concat(parts).toString() });
+        res.end('{"ok":true}');
+      });
+      return;
+    }
     let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
       const body = JSON.parse(b);
+      if (u.pathname.endsWith('/known')) return res.end(JSON.stringify({ ok: true, keys: body.keys.filter((k) => naraKnown.has(k)) }));
+      body.rows.forEach((r) => naraKnown.add(r.key));
       naraRows.push(...body.rows);
       res.end(JSON.stringify({ ok: true, results: body.rows.map((r) => ({ key: r.key, saved: 'created', match: 'linked', project_id: 1, error: null })) }));
     });
@@ -201,7 +219,23 @@ const server = http.createServer((req, res) => {
     });
     return;
   }
-  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+  const grid = /050_cstpop_grid(\d?)\.do$/.exec(u.pathname);
+  if (grid || u.pathname.endsWith('050_cstpop_FILEDOWN.do')) {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      const q = new URLSearchParams(b);
+      if (grid) {
+        const list = (ATT[q.get('hi_inst_pln_no')] || {})[grid[1] || 1] || [];
+        res.writeHead(200, { 'content-type': 'application/json' });
+        return res.end(JSON.stringify({ totalRows: list.length, list: list.map(([no, pg, nm]) => ({ INST_PLN_NO: q.get('hi_inst_pln_no'), ATCH_NO: no, ATCH_PAGE: pg, ATCH_FILE_TERM: nm })) }));
+      }
+      // 로그인 쿠키가 없으면 실제 사이트처럼 안내 화면을 준다
+      if (!/sid=ok/.test(req.headers.cookie || '') || loginPage) { res.writeHead(200, { 'content-type': 'text/html' }); return res.end('<html>login</html>'); }
+      res.writeHead(200, { 'content-type': 'application/octet-stream' });
+      res.end(`%PDF ${q.get('P_INST_PLN_NO')} ${q.get('P_ATCH_NO')}-${q.get('P_ATCH_PAGE')}`);
+    });
+    return;
+  }
+  res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', 'set-cookie': 'sid=ok; Path=/; HttpOnly; SameSite=Strict' });
   if (u.pathname.endsWith('cstpop.do') && u.searchParams.get('frame')) {
     popupsOpened++;
     return res.end(`<!DOCTYPE html><html><head><meta charset="UTF-8"><title>설치계획서</title></head><body style="margin:0"><iframe src="/C0/C0_02/cstpop_body.do?id=${u.searchParams.get('id')}" style="width:100%;height:900px;border:0"></iframe></body></html>`);
@@ -216,7 +250,7 @@ const base = `http://127.0.0.1:${server.address().port}`;
 
 async function runVariant(v) {
 console.log(`\n===== 변형 ${v} =====`);
-sheet = SHEET0.map((r) => ({ ...r })); popupsOpened = 0; tokens.clear(); naraRows = [];
+sheet = SHEET0.map((r) => ({ ...r })); popupsOpened = 0; tokens.clear(); naraRows = []; naraFiles = []; naraKnown.clear(); naraFailOnce = true;
 const prof = path.join(outDir, 'profile-crawl-' + v);
 fs.rmSync(prof, { recursive: true, force: true });
 const ctx = await chromium.launchPersistentContext(prof, {
@@ -322,6 +356,11 @@ check('nara: 에너지원은 구조화된 배열',
   JSON.stringify(n1.energy) === JSON.stringify([{ source: '지열', form: '수직밀폐형', capacity_kw: 336.06 }, { source: '태양광', form: 'BIPV', capacity_kw: 17.544 }]),
   JSON.stringify(n1.energy));
 const log = await storage('crawlLog');
+const kinds = (k) => naraFiles.filter((f) => f.key === k).map((f) => `${f.kind}:${f.name}`).sort().join(' | ');
+check('files: 지열 사업은 도면·검토서·기타, 실패한 장비일람표는 빠짐', kinds('2603040001') === 'drawing:BIPV 설치도.pdf | drawing:지열 배치도.pdf | geo_review:지열_이용 검토서(최종).pdf | other:건축허가서.pdf', kinds('2603040001'));
+check('files: 지열이 아니면 기타 칸은 받지 않음', kinds('2608280007') === 'drawing:배치도.pdf', kinds('2608280007'));
+check('files: 내용이 그대로 전달됨', (naraFiles.find((f) => f.name === '지열 배치도.pdf') || {}).body === '%PDF PLN-2603040001 8-30');
+check('files: 실패가 있으면 끝남으로 기록하지 않음', !log['2603040001'].files.done && log['2608280007'].files.done === true, JSON.stringify(log['2603040001'].files));
 check('log: 나라 앱 결과 기록', log['2603040001'] && log['2603040001'].nara === 'linked', JSON.stringify(log['2603040001']));
 const statuses = Object.values(log).map((v) => v.status).sort().join(',');
 check('log: 7건 기록 (written 2, exists 1, past 2, nodate 2)', statuses === 'exists,nodate,nodate,past,past,written,written', statuses);
@@ -337,8 +376,9 @@ await listPage.goto(`${base}/C0/list.do?v=${v}&page=1`);
 await listPage.waitForSelector('#nrcrawl-panel');
 await listPage.click('#nrcrawl-panel [data-act="start"]');
 await waitDone(st.startedAt);
-check('rerun: 기록된 건은 열지 않고, 일정 없음 2건만 다시 확인', popupsOpened === openedFirst + 2, `opened=${popupsOpened}`);
+check('rerun: 일정 없음 2건과 첨부가 덜 받아진 1건만 다시 확인', popupsOpened === openedFirst + 3, `opened=${popupsOpened}`);
 const log2 = await storage('crawlLog');
+check('rerun: 빠졌던 장비일람표만 더 받음', naraFiles.length === 6 && naraFiles.at(-1).name === '장비일람표.pdf' && log2['2603040001'].files.done === true, String(naraFiles.length));
 check('rerun: 일정 없음 건은 여전히 제외', Object.values(log2).filter((x) => x.status === 'nodate').length === 2);
 check('rerun: 시트에 중복 기록 없음', sheet.length === 4, String(sheet.length));
 check('rerun: 나라 앱에 다시 보내지 않음', naraRows.length === 3, String(naraRows.length));
