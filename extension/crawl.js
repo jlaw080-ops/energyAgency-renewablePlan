@@ -659,6 +659,13 @@
         const asked = settings.naraUrl ? await send({ type: 'nara-known', keys: list.items.map((x) => x.key) }) : null;
         const known = new Set((asked && asked.ok && asked.keys) || []);
         const takesFiles = !!(asked && asked.ok);
+        // 묻지 못했으면 첨부가 빠진 것을 알린다 — 말없이 넘어가면 성공으로 보인다
+        if (settings.naraUrl && !takesFiles) {
+          const st = await getState();
+          const stats = st.stats || {};
+          stats.fileErrors = (stats.fileErrors || 0) + 1;
+          await patchState({ stats });
+        }
 
         for (const it of list.items) {
           let st = await getState();
