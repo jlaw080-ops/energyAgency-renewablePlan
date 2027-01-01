@@ -19,7 +19,7 @@
   if (window.__nrCrawlLoaded) return;
   window.__nrCrawlLoaded = true;
 
-  const VERSION = '1.7.0';
+  const VERSION = '1.8.0';
   const isTop = window.top === window;
   const STATE = 'crawlState';     // { running, awaiting, assist, page, stats, startedAt, all }
   const ALL = 'crawlAll';         // (sync) 준공일 조건 없이 전체 받기 — 패널 체크박스
@@ -205,6 +205,16 @@
     };
   }
 
+  // 지열 줄의 링크 engy_new('계획번호','개요번호','A01309')에서 개요번호를 읽는다. 지열 창을 여는 데 쓴다
+  function geoOverviews() {
+    const out = new Set();
+    for (const a of document.querySelectorAll('[onclick*="engy_new("]')) {
+      const m = /engy_new\(\s*'[^']*'\s*,\s*'([^']*)'\s*,\s*'([^']*)'/.exec(a.getAttribute('onclick'));
+      if (m && m[2] === GEO_CODE) out.add(m[1]);
+    }
+    return [...out];
+  }
+
   // 첨부서류 목록을 물을 때 사이트 화면이 함께 보내는 값 (내부 계획번호 등)
   function planForm() {
     const out = {};
@@ -262,6 +272,7 @@
     }
     if (data && (data.name || data.end)) {
       data.url = location.href;
+      data.geo = geoOverviews(); // 늦게 그려지는 에너지원 표를 기다린 뒤에 읽는다
       await set({ [INBOX]: { key, data, at: Date.now() } });
       await sleep(200);
       send({ type: 'close-me' });
@@ -587,6 +598,8 @@
   const SLOT_KIND = { 5: 'drawing', 7: 'equipment' }; // 첨부서류 화면의 칸: 5 설치도면·배치도, 7 장비일람표, 8 기타
   const ETC_SLOT = 8;
   const ALL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8];
+  const GEO_CODE = 'A01309';
+  const GEO_URL = '/C0/C0_02/C0_02_01_023_cstpop.do';
   const isReview = (name) => /지열.*검토|이용검토/.test(String(name).normalize('NFC').replace(/[\s_()\-.]/g, ''));
 
   async function slotFiles(form, slot) {
@@ -616,9 +629,34 @@
     return out;
   }
 
+  // 지열이용검토서는 첨부가 아니라 번호로 여는 별도 화면이다. 지열 창에서 번호(최대 3개)만 읽어 둔다.
+  // 화면을 PDF로 저장하는 일은 확장이 할 수 없어, 수집 봇이 crawlState.reviews를 보고 한다
+  async function geoReviews(d) {
+    const found = [];
+    const isGeo = (d.energy || []).some((e) => /지열/.test(e.source));
+    if (isGeo && !(d.geo || []).length) throw new Error('지열 창을 여는 링크를 찾지 못했습니다');
+    for (const no of d.geo || []) {
+      const res = await fetch(GEO_URL, {
+        method: 'POST',
+        body: new URLSearchParams({ hi_inst_pln_no: d.form.hi_inst_pln_no, hi_prvs_ovrvw_no: no, hi_rege_biz_fld_code: GEO_CODE, hi_action: 'undefined', hi_proc_stat_code: d.form.hi_proc_stat_code || '' }),
+        signal: AbortSignal.timeout(20000),
+      });
+      if (!res.ok) throw new Error(`지열 창 HTTP ${res.status}`);
+      const doc = new DOMParser().parseFromString(await res.text(), 'text/html');
+      const user = doc.querySelector('[name="hi_user_id"], #hi_user_id');
+      const boxes = [...doc.querySelectorAll('input[name^="P_HEATH_USE_NO_"]')];
+      if (!user || !boxes.length) throw new Error('지열 창에서 검토서 번호 칸을 찾지 못했습니다');
+      for (const b of boxes) {
+        const v = (b.getAttribute('value') || '').trim();
+        if (v && !found.some((x) => x.no === v)) found.push({ no: v, brnum: user.getAttribute('value') || '' });
+      }
+    }
+    return found;
+  }
+
   // 첨부를 받아 기록(entry.files)을 채운다. 하나라도 실패하면 done을 남기지 않아 다음 실행 때 나머지를 다시 받는다
   async function collectFiles(it, d, entry, stats) {
-    const files = { got: [...((entry.files && entry.files.got) || [])] };
+    const files = { v: FILES_V, got: [...((entry.files && entry.files.got) || [])] };
     entry.files = files;
     try {
       if (!d.form || !d.form.hi_inst_pln_no) throw new Error('설치계획서 내부 번호를 찾지 못했습니다');
@@ -632,6 +670,12 @@
         else { failed++; files.error = `${f.name}: ${(r && r.error) || '응답 없음'}`; }
       }
       stats.fileErrors = (stats.fileErrors || 0) + failed;
+      const reviews = await geoReviews(d);
+      if (reviews.length) {
+        files.reviews = reviews.map((x) => x.no);
+        const todo = reviews.filter((x) => !files.got.includes(`review-${x.no}`)).map((x) => ({ key: it.key, ...x }));
+        if (todo.length) await patchState({ reviews: [...((await getState()).reviews || []), ...todo] });
+      }
       if (!failed) { files.done = true; files.stage = it.stage; }
     } catch (e) {
       files.error = String(e && e.message || e);
@@ -639,7 +683,10 @@
     }
   }
 
-  const needsFiles = (entry, it) => !entry.files || !entry.files.done || entry.files.stage !== it.stage;
+  // v: 받는 종류가 늘면 올린다 — 예전에 끝난 건도 한 번 다시 열어 빠진 것만 받는다 (2: 지열이용검토서)
+  const FILES_V = 2;
+  const needsFiles = ({ files }, it) => !files || !files.done || files.v !== FILES_V || files.stage !== it.stage ||
+    (files.reviews || []).some((no) => !files.got.includes(`review-${no}`));
 
   let running = false;
   async function runCrawl() {

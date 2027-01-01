@@ -114,7 +114,7 @@ function listHtml(page, v) {
 // SBGrid 흉내 에너지원 표: 본문 표가 먼저, 머리글 표가 뒤. 숨은 열 포함, 빈 채움 줄, 늦게 그려짐
 function sbEnergy(p) {
   const td = (ci, v, hide) => `<td data-colindex="${ci}"${hide ? ' style="display:none"' : ''}><span>${v}</span></td>`;
-  const rows = p.energy.map((e, i) => `<tr data-rowindex="${i + 1}">${td(0, i + 1)}${td(1, 'X' + i, true)}${td(2, `<a href="#">${e[0]}</a>`)}${td(3, e[1])}${td(4, e[2])}${td(5, '864')}${td(6, '1.26')}${td(7, '365,848.36')}</tr>`);
+  const rows = p.energy.map((e, i) => `<tr data-rowindex="${i + 1}">${td(0, i + 1)}${td(1, 'X' + i, true)}${td(2, `<a href="#" onclick="engy_new('PLN-${p.no}','${i + 1}', '${e[0] === '지열' ? 'A01309' : 'A01304'}');">${e[0]}</a>`)}${td(3, e[1])}${td(4, e[2])}${td(5, '864')}${td(6, '1.26')}${td(7, '365,848.36')}</tr>`);
   while (rows.length < 4) rows.push(`<tr data-rowindex="${rows.length + 1}">${[0, 1, 2, 3, 4, 5, 6, 7].map((c) => td(c, '', c === 1)).join('')}</tr>`);
   const head = `<tr data-rowindex="0">${td(0, '순번')}${td(1, '숨김', true)}${td(2, '에너지원')}${td(3, '에너지원형태')}${td(4, '설치의무용량')}${td(5, '단위에너지생산량')}${td(6, '보정계수')}${td(7, '신재생에너지 생산량(kwh/yr)')}</tr>`;
   return `<div class="sbgrid_area"><div class="sb_body"><table>${rows.join('')}</table></div><div class="sb_head"><table>${head}</table></div></div>`;
@@ -128,7 +128,7 @@ function sbUse() {
 
 function popupHtml(id, sb) {
   const p = byId[id];
-  const en = p.energy.map((e, i) => `<tr><td>${i + 1}</td><td><a href="#">${e[0]}</a></td><td>${e[1]}</td><td>${e[2]}</td><td>864</td><td>1.26</td><td>1</td><td><button>수정</button></td></tr>`).join('');
+  const en = p.energy.map((e, i) => `<tr><td>${i + 1}</td><td><a href="#" onclick="engy_new('PLN-${p.no}','${i + 1}', '${e[0] === '지열' ? 'A01309' : 'A01304'}');">${e[0]}</a></td><td>${e[1]}</td><td>${e[2]}</td><td>864</td><td>1.26</td><td>1</td><td><button>수정</button></td></tr>`).join('');
   // 실제 화면처럼 값은 페이지가 뜬 뒤 스크립트로 채운다
   return `<!DOCTYPE html><html lang="ko"><head><meta charset="UTF-8"><title>설치계획서</title></head><body>
   <input type="hidden" id="hi_inst_pln_no" value="PLN-${id}"><input type="hidden" id="hi_proc_stat_code" value="A11040">
@@ -176,6 +176,7 @@ let popupsOpened = 0;
 const NARA_TOKEN = 'test-import-token';
 let naraRows = [], naraFiles = [], naraFailOnce = true, loginPage = false;
 const naraKnown = new Set();
+const geoAsked = [];
 // 사이트 첨부서류: 칸 번호 → 파일. 지열 사업(2603040001)에만 여러 칸을 둔다
 const ATT = {
   'PLN-2603040001': { 1: [['1', '1', '설치계획서.pdf']], 5: [['8', '30', '지열 배치도.pdf'], ['8', '31', 'BIPV 설치도.pdf']], 7: [['10', '29', '장비일람표.pdf']], 8: [['11', '5', '지열_이용 검토서(최종).pdf'], ['11', '6', '건축허가서.pdf']] },
@@ -216,6 +217,15 @@ const server = http.createServer((req, res) => {
         sheet.push(r); return { key: r._key, status: 'written', row: sheet.length };
       });
       res.end(JSON.stringify({ ok: true, results }));
+    });
+    return;
+  }
+  // 지열 창: 검토서 번호 칸 (최대 3개, 빈 칸 포함)
+  if (u.pathname.endsWith('023_cstpop.do')) {
+    let b = ''; req.on('data', (c) => (b += c)); req.on('end', () => {
+      const q = new URLSearchParams(b); geoAsked.push(q.get('hi_inst_pln_no') + '/' + q.get('hi_prvs_ovrvw_no'));
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
+      res.end('<html><body><input type="hidden" name="hi_user_id" value="1234567890"><input name="P_HEATH_USE_NO_1" value="202500243"><input name="P_HEATH_USE_NO_2" value=""></body></html>');
     });
     return;
   }
@@ -260,6 +270,12 @@ const ctx = await chromium.launchPersistentContext(prof, {
 const sw = ctx.serviceWorkers()[0] || (await ctx.waitForEvent('serviceworker'));
 const extId = sw.url().split('/')[2];
 const storage = (k) => sw.evaluate((k) => new Promise((r) => chrome.storage.local.get(k, (v) => r(v[k]))), k);
+// 수집 봇이 검토서를 저장하고 남기는 기록을 흉내 낸다
+const botSavesReviews = () => sw.evaluate(async () => {
+  const { crawlLog } = await chrome.storage.local.get('crawlLog');
+  for (const { files } of Object.values(crawlLog)) for (const no of (files && files.reviews) || []) if (!files.got.includes(`review-${no}`)) files.got.push(`review-${no}`);
+  await chrome.storage.local.set({ crawlLog });
+});
 
 // 1) 설정: 시트 연결
 const opt = await ctx.newPage();
@@ -360,6 +376,7 @@ const kinds = (k) => naraFiles.filter((f) => f.key === k).map((f) => `${f.kind}:
 check('files: 지열 사업은 도면·검토서·기타, 실패한 장비일람표는 빠짐', kinds('2603040001') === 'drawing:BIPV 설치도.pdf | drawing:지열 배치도.pdf | geo_review:지열_이용 검토서(최종).pdf | other:건축허가서.pdf', kinds('2603040001'));
 check('files: 지열이 아니면 기타 칸은 받지 않음', kinds('2608280007') === 'drawing:배치도.pdf', kinds('2608280007'));
 check('files: 내용이 그대로 전달됨', (naraFiles.find((f) => f.name === '지열 배치도.pdf') || {}).body === '%PDF PLN-2603040001 8-30');
+check('review: 지열 사업만 검토서 번호를 읽어 봇에게 남김', geoAsked.join() === 'PLN-2603040001/1' && st.reviews.length === 1 && st.reviews[0].key === '2603040001' && st.reviews[0].no === '202500243' && st.reviews[0].brnum === '1234567890', `${geoAsked} ${JSON.stringify(st.reviews)}`);
 check('files: 실패가 있으면 끝남으로 기록하지 않음', !log['2603040001'].files.done && log['2608280007'].files.done === true, JSON.stringify(log['2603040001'].files));
 check('log: 나라 앱 결과 기록', log['2603040001'] && log['2603040001'].nara === 'linked', JSON.stringify(log['2603040001']));
 const statuses = Object.values(log).map((v) => v.status).sort().join(',');
@@ -379,6 +396,8 @@ await waitDone(st.startedAt);
 check('rerun: 일정 없음 2건과 첨부가 덜 받아진 1건만 다시 확인', popupsOpened === openedFirst + 3, `opened=${popupsOpened}`);
 const log2 = await storage('crawlLog');
 check('rerun: 빠졌던 장비일람표만 더 받음', naraFiles.length === 6 && naraFiles.at(-1).name === '장비일람표.pdf' && log2['2603040001'].files.done === true, String(naraFiles.length));
+check('review: 아직 못 받은 검토서는 다음 실행에도 남김', (await storage('crawlState')).reviews.length === 1);
+await botSavesReviews();
 check('rerun: 일정 없음 건은 여전히 제외', Object.values(log2).filter((x) => x.status === 'nodate').length === 2);
 check('rerun: 시트에 중복 기록 없음', sheet.length === 4, String(sheet.length));
 check('rerun: 나라 앱에 다시 보내지 않음', naraRows.length === 3, String(naraRows.length));
@@ -408,6 +427,7 @@ await opt.reload();
 await opt.waitForFunction(() => /\(준공 경과\)/.test(document.querySelector('#cr-table').textContent));
 check('settings: 작업 기록에 (준공 경과) 표시', true);
 // 켠 채로 다시 실행하면 더 열지 않는다 — 모두 보냈기 때문
+await botSavesReviews();
 await listPage.click('#nrcrawl-panel [data-act="start"]');
 await waitDone(stAll.startedAt);
 check('all: 다시 실행해도 여는 건 없음', popupsOpened === openedBefore + 4, `opened=${popupsOpened - openedBefore}`);
