@@ -273,7 +273,7 @@ const storage = (k) => sw.evaluate((k) => new Promise((r) => chrome.storage.loca
 // 수집 봇이 검토서를 저장하고 남기는 기록을 흉내 낸다
 const botSavesReviews = () => sw.evaluate(async () => {
   const { crawlLog } = await chrome.storage.local.get('crawlLog');
-  for (const { files } of Object.values(crawlLog)) for (const no of (files && files.reviews) || []) if (!files.got.includes(`review-${no}`)) files.got.push(`review-${no}`);
+  for (const { files } of Object.values(crawlLog)) for (const no of (files && files.reviews) || []) if (!files.got.includes(`reviewfile-${no}`)) files.got.push(`reviewfile-${no}`);
   await chrome.storage.local.set({ crawlLog });
 });
 

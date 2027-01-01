@@ -19,7 +19,7 @@
   if (window.__nrCrawlLoaded) return;
   window.__nrCrawlLoaded = true;
 
-  const VERSION = '1.8.0';
+  const VERSION = '1.8.1';
   const isTop = window.top === window;
   const STATE = 'crawlState';     // { running, awaiting, assist, page, stats, startedAt, all }
   const ALL = 'crawlAll';         // (sync) 준공일 조건 없이 전체 받기 — 패널 체크박스
@@ -599,6 +599,7 @@
   const ETC_SLOT = 8;
   const ALL_SLOTS = [1, 2, 3, 4, 5, 6, 7, 8];
   const GEO_CODE = 'A01309';
+  const REVIEW_MARK = 'reviewfile'; // 봇이 검토서를 저장하면 남기는 표시 (나라 앱 nr_review.py의 MARK와 같아야 한다)
   const GEO_URL = '/C0/C0_02/C0_02_01_023_cstpop.do';
   const isReview = (name) => /지열.*검토|이용검토/.test(String(name).normalize('NFC').replace(/[\s_()\-.]/g, ''));
 
@@ -630,7 +631,7 @@
   }
 
   // 지열이용검토서는 첨부가 아니라 번호로 여는 별도 화면이다. 지열 창에서 번호(최대 3개)만 읽어 둔다.
-  // 화면을 PDF로 저장하는 일은 확장이 할 수 없어, 수집 봇이 crawlState.reviews를 보고 한다
+  // 검토서 파일을 받는 일은 수집 봇이 crawlState.reviews를 보고 한다
   async function geoReviews(d) {
     const found = [];
     const isGeo = (d.energy || []).some((e) => /지열/.test(e.source));
@@ -673,7 +674,7 @@
       const reviews = await geoReviews(d);
       if (reviews.length) {
         files.reviews = reviews.map((x) => x.no);
-        const todo = reviews.filter((x) => !files.got.includes(`review-${x.no}`)).map((x) => ({ key: it.key, ...x }));
+        const todo = reviews.filter((x) => !files.got.includes(`${REVIEW_MARK}-${x.no}`)).map((x) => ({ key: it.key, ...x }));
         if (todo.length) await patchState({ reviews: [...((await getState()).reviews || []), ...todo] });
       }
       if (!failed) { files.done = true; files.stage = it.stage; }
@@ -686,7 +687,7 @@
   // v: 받는 종류가 늘면 올린다 — 예전에 끝난 건도 한 번 다시 열어 빠진 것만 받는다 (2: 지열이용검토서)
   const FILES_V = 2;
   const needsFiles = ({ files }, it) => !files || !files.done || files.v !== FILES_V || files.stage !== it.stage ||
-    (files.reviews || []).some((no) => !files.got.includes(`review-${no}`));
+    (files.reviews || []).some((no) => !files.got.includes(`${REVIEW_MARK}-${no}`));
 
   let running = false;
   async function runCrawl() {
